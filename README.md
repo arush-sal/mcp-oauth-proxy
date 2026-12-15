@@ -176,8 +176,10 @@ need no changes.
 - `COOKIE_REFRESH` (default `720h`, i.e. 30 days) sets the refresh-token
   lifetime, the refresh cookie `Max-Age`, and the authorization grant expiry
   (which mirrors the refresh token). Both slide forward on every successful
-  refresh, so `COOKIE_REFRESH` is an idle timeout: a session that refreshes at
-  least once per `COOKIE_REFRESH` never has to log in again.
+  refresh, so `COOKIE_REFRESH` is an idle timeout rather than a fixed deadline:
+  a session that refreshes at least once per `COOKIE_REFRESH` is not forced to
+  log in again by expiry. There is no absolute session lifetime; the allowlist
+  is re-checked on every refresh against the identity stored at login.
 - Both accept a Go duration string parsed with
   [`time.ParseDuration`](https://pkg.go.dev/time#ParseDuration) (e.g. `30m`,
   `90m`, `2h`, `720h`). Values must be strictly positive; a non-positive or

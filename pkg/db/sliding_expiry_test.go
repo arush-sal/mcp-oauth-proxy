@@ -116,3 +116,25 @@ func TestExtendGrantUnknownGrantErrors(t *testing.T) {
 	store := newTestStore(t)
 	assert.Error(t, store.ExtendGrant("missing", "u1", time.Now().Add(time.Hour).Unix()))
 }
+
+// TestUpdateGrantKeepsExpiry proves a props update made from a stale read of
+// the grant cannot roll back an expiry a concurrent refresh just extended.
+func TestUpdateGrantKeepsExpiry(t *testing.T) {
+	store := newTestStore(t)
+	now := time.Now()
+	require.NoError(t, store.StoreGrant(&types.Grant{ID: "g1", ClientID: "c", UserID: "u1", CreatedAt: now.Unix(), ExpiresAt: now.Add(time.Minute).Unix()}))
+
+	stale, err := store.GetGrant("g1", "u1")
+	require.NoError(t, err)
+
+	extended := now.Add(time.Hour).Unix()
+	require.NoError(t, store.ExtendGrant("g1", "u1", extended))
+
+	stale.Props = map[string]any{"k": "v"}
+	require.NoError(t, store.UpdateGrant(stale))
+
+	got, err := store.GetGrant("g1", "u1")
+	require.NoError(t, err)
+	assert.Equal(t, extended, got.ExpiresAt)
+	assert.Equal(t, "v", got.Props["k"])
+}

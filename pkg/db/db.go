@@ -169,14 +169,16 @@ func (d *Store) StoreGrant(grant *types.Grant) error {
 	return d.db.Create(gormGrant).Error
 }
 
-// UpdateGrant updates an existing grant's properties
+// UpdateGrant updates an existing grant's properties. It deliberately does not
+// write expires_at: callers update props from an earlier read, and writing the
+// expiry back would undo an extension made by a concurrent refresh. Expiry is
+// changed only through ExtendGrant.
 func (d *Store) UpdateGrant(grant *types.Grant) error {
 	// Convert types for GORM
 	updateGrant := &types.Grant{
-		Scope:     types.StringSlice(grant.Scope),
-		Metadata:  types.JSON(grant.Metadata),
-		Props:     types.JSON(grant.Props),
-		ExpiresAt: grant.ExpiresAt,
+		Scope:    types.StringSlice(grant.Scope),
+		Metadata: types.JSON(grant.Metadata),
+		Props:    types.JSON(grant.Props),
 	}
 
 	result := d.db.Model(&types.Grant{}).Where("id = ? AND user_id = ?", grant.ID, grant.UserID).Updates(updateGrant)
