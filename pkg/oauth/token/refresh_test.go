@@ -46,6 +46,34 @@ type fakeStore struct {
 	revoked       []string
 	revokedGrants []string
 	codeConsumed  bool
+
+	// Sliding-expiry writes recorded by ExtendGrant / TouchClient, and errors
+	// they return (to prove a failed extend never fails the request).
+	extendedGrants map[string]int64
+	touchedClients map[string]time.Duration
+	extendErr      error
+	touchErr       error
+}
+
+func (s *fakeStore) ExtendGrant(grantID, _ string, expiresAt int64) error {
+	if s.extendErr != nil {
+		return s.extendErr
+	}
+	if s.extendedGrants == nil {
+		s.extendedGrants = map[string]int64{}
+	}
+	s.extendedGrants[grantID] = expiresAt
+	return nil
+}
+func (s *fakeStore) TouchClient(clientID string, ttl time.Duration) error {
+	if s.touchErr != nil {
+		return s.touchErr
+	}
+	if s.touchedClients == nil {
+		s.touchedClients = map[string]time.Duration{}
+	}
+	s.touchedClients[clientID] = ttl
+	return nil
 }
 
 func (s *fakeStore) GetClient(string) (*types.ClientInfo, error) { return s.client, nil }
@@ -191,7 +219,7 @@ func TestAuthorizationCodeGrant_PublicClientRejectsEmptyChallenge(t *testing.T) 
 	// remaining reason to reject is the public-client PKCE enforcement.
 	store.client.RedirectUris = []string{"https://app.example/cb"}
 
-	h := NewHandler(store, nil, make([]byte, 32), defaultSession())
+	h := NewHandler(store, nil, make([]byte, 32), defaultSession(), 0)
 
 	form := url.Values{}
 	form.Set("grant_type", "authorization_code")
@@ -218,7 +246,7 @@ func TestAuthorizationCodeGrant_PublicClientS256Succeeds(t *testing.T) {
 	store.grant.CodeChallenge = pkceS256("the-verifier")
 	store.grant.CodeChallengeMethod = "S256"
 
-	h := NewHandler(store, nil, make([]byte, 32), defaultSession())
+	h := NewHandler(store, nil, make([]byte, 32), defaultSession(), 0)
 
 	form := url.Values{}
 	form.Set("grant_type", "authorization_code")
@@ -249,7 +277,7 @@ func TestAuthorizationCodeGrant_PublicClientRejectsPlainPKCE(t *testing.T) {
 	store.grant.CodeChallengeMethod = "plain"
 	store.client.RedirectUris = []string{"https://app.example/cb"}
 
-	h := NewHandler(store, nil, make([]byte, 32), defaultSession())
+	h := NewHandler(store, nil, make([]byte, 32), defaultSession(), 0)
 
 	form := url.Values{}
 	form.Set("grant_type", "authorization_code")
@@ -282,7 +310,7 @@ func TestAuthorizationCodeGrant_ConfidentialClientPlainPKCESucceeds(t *testing.T
 	store.grant.CodeChallenge = "challenge"
 	store.grant.CodeChallengeMethod = "plain"
 
-	h := NewHandler(store, nil, make([]byte, 32), defaultSession())
+	h := NewHandler(store, nil, make([]byte, 32), defaultSession(), 0)
 
 	form := url.Values{}
 	form.Set("grant_type", "authorization_code")
@@ -311,7 +339,7 @@ func TestAuthorizationCodeGrant_ConfidentialClientNoPKCESucceeds(t *testing.T) {
 	store.grant.CodeChallengeMethod = ""
 	store.client.RedirectUris = []string{"https://app.example/cb"}
 
-	h := NewHandler(store, nil, make([]byte, 32), defaultSession())
+	h := NewHandler(store, nil, make([]byte, 32), defaultSession(), 0)
 
 	form := url.Values{}
 	form.Set("grant_type", "authorization_code")
@@ -350,7 +378,7 @@ func TestAuthorizationCodeGrant_LoopbackRedirectAnyPort(t *testing.T) {
 	t.Run("different port accepted", func(t *testing.T) {
 		store := authCodeStore(t)
 		store.client.RedirectUris = []string{"http://localhost:40001/callback"}
-		h := NewHandler(store, nil, make([]byte, 32), defaultSession())
+		h := NewHandler(store, nil, make([]byte, 32), defaultSession(), 0)
 
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, authCodeReqWithRedirect("http://localhost:40002/callback"))
@@ -363,7 +391,7 @@ func TestAuthorizationCodeGrant_LoopbackRedirectAnyPort(t *testing.T) {
 	t.Run("different path rejected", func(t *testing.T) {
 		store := authCodeStore(t)
 		store.client.RedirectUris = []string{"http://localhost:40001/callback"}
-		h := NewHandler(store, nil, make([]byte, 32), defaultSession())
+		h := NewHandler(store, nil, make([]byte, 32), defaultSession(), 0)
 
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, authCodeReqWithRedirect("http://localhost:40002/evil"))
@@ -377,7 +405,7 @@ func TestAuthorizationCodeGrant_LoopbackRedirectAnyPort(t *testing.T) {
 
 func TestAuthorizationCodeGrant_RejectsMissingPKCEVerifier(t *testing.T) {
 	store := authCodeStore(t)
-	h := NewHandler(store, nil, make([]byte, 32), defaultSession())
+	h := NewHandler(store, nil, make([]byte, 32), defaultSession(), 0)
 	req := newAuthCodeRequest("the-code", "client")
 	require.NoError(t, req.ParseForm())
 	req.Form.Del("code_verifier")
@@ -395,7 +423,7 @@ func TestAuthorizationCodeGrant_RejectsMissingPKCEVerifier(t *testing.T) {
 
 func TestAuthorizationCodeGrant_RejectsSecondRedemption(t *testing.T) {
 	store := authCodeStore(t)
-	h := NewHandler(store, nil, make([]byte, 32), defaultSession())
+	h := NewHandler(store, nil, make([]byte, 32), defaultSession(), 0)
 
 	first := httptest.NewRecorder()
 	h.ServeHTTP(first, newAuthCodeRequest("the-code", "client"))
@@ -421,7 +449,7 @@ func TestAuthorizationCodeGrant_RefreshTokenExpiresAtHonorsCustomConfig(t *testi
 	session, err := types.ResolveSessionConfig(&types.Config{CookieRefresh: "240h"})
 	require.NoError(t, err)
 
-	h := NewHandler(store, a, make([]byte, 32), session)
+	h := NewHandler(store, a, make([]byte, 32), session, 0)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, newAuthCodeRequest("the-code", "client"))
 
@@ -439,7 +467,7 @@ func TestAuthorizationCodeGrant_RefreshTokenExpiresAtDefault(t *testing.T) {
 	a, err := authz.New(authz.Config{EmailDomains: []string{"example.com"}})
 	require.NoError(t, err)
 
-	h := NewHandler(store, a, make([]byte, 32), defaultSession())
+	h := NewHandler(store, a, make([]byte, 32), defaultSession(), 0)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, newAuthCodeRequest("the-code", "client"))
 
@@ -470,7 +498,7 @@ func TestRefreshTokenGrant_DeniesAndRevokesSession(t *testing.T) {
 	a, err := authz.New(authz.Config{EmailDomains: []string{"example.com"}}) // no longer matches
 	require.NoError(t, err)
 
-	h := NewHandler(store, a, make([]byte, 32), defaultSession())
+	h := NewHandler(store, a, make([]byte, 32), defaultSession(), 0)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, newRefreshRequest("old-refresh", "client"))
 
@@ -488,7 +516,7 @@ func TestRefreshTokenGrant_DeniesAndRevokesSession(t *testing.T) {
 func TestRefreshTokenGrant_NilAuthorizerDenies(t *testing.T) {
 	store := baseStore(t, idtoken.Claims{Email: "user@example.com", EmailVerified: true})
 
-	h := NewHandler(store, nil, make([]byte, 32), defaultSession())
+	h := NewHandler(store, nil, make([]byte, 32), defaultSession(), 0)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, newRefreshRequest("old-refresh", "client"))
 
@@ -504,7 +532,7 @@ func TestRefreshTokenGrant_RotatesAndRevokesOldToken(t *testing.T) {
 	a, err := authz.New(authz.Config{EmailDomains: []string{"example.com"}})
 	require.NoError(t, err)
 
-	h := NewHandler(store, a, make([]byte, 32), defaultSession())
+	h := NewHandler(store, a, make([]byte, 32), defaultSession(), 0)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, newRefreshRequest("old-refresh", "client"))
 
@@ -538,7 +566,7 @@ func TestRefreshTokenGrant_TTLDefaultsReproduceLegacy(t *testing.T) {
 	a, err := authz.New(authz.Config{EmailDomains: []string{"example.com"}})
 	require.NoError(t, err)
 
-	h := NewHandler(store, a, make([]byte, 32), defaultSession())
+	h := NewHandler(store, a, make([]byte, 32), defaultSession(), 0)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, newRefreshRequest("old-refresh", "client"))
 
@@ -563,7 +591,7 @@ func TestRefreshTokenGrant_TTLHonorsCustomConfig(t *testing.T) {
 	session, err := types.ResolveSessionConfig(&types.Config{CookieExpire: "45m", CookieRefresh: "10h"})
 	require.NoError(t, err)
 
-	h := NewHandler(store, a, make([]byte, 32), session)
+	h := NewHandler(store, a, make([]byte, 32), session, 0)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, newRefreshRequest("old-refresh", "client"))
 
@@ -636,7 +664,7 @@ func TestAuthorizationCodeGrant_RedirectURIBoundToAuthorizeRequest(t *testing.T)
 			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
 			rec := httptest.NewRecorder()
-			NewHandler(store, nil, make([]byte, 32), defaultSession()).ServeHTTP(rec, req)
+			NewHandler(store, nil, make([]byte, 32), defaultSession(), 0).ServeHTTP(rec, req)
 
 			if tc.wantOK {
 				require.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
@@ -657,7 +685,7 @@ func TestAuthorizationCodeGrant_RedirectURIMismatchDoesNotBurnCode(t *testing.T)
 	store := authCodeStore(t)
 	store.client.RedirectUris = []string{bound}
 	store.grant.RedirectURI = bound
-	h := NewHandler(store, nil, make([]byte, 32), defaultSession())
+	h := NewHandler(store, nil, make([]byte, 32), defaultSession(), 0)
 
 	send := func(uri string) *httptest.ResponseRecorder {
 		form := url.Values{}
@@ -698,7 +726,7 @@ func TestAuthorizationCodeGrant_BoundGrantWithoutPKCEOmittedRedirect(t *testing.
 	store.grant.RedirectURI = bound
 	store.grant.CodeChallenge = ""
 	store.grant.CodeChallengeMethod = ""
-	h := NewHandler(store, nil, make([]byte, 32), defaultSession())
+	h := NewHandler(store, nil, make([]byte, 32), defaultSession(), 0)
 
 	form := url.Values{}
 	form.Set("grant_type", "authorization_code")

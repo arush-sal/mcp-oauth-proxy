@@ -130,6 +130,21 @@ func (d *Store) CleanupExpiredClients() error {
 	return nil
 }
 
+// TouchClient slides a DCR client's expiry to now+ttl on use, making the TTL an
+// idle timeout. It is a no-op when ttl <= 0, for static clients, for
+// never-expiring clients (expires_at = 0), and for clients that have already
+// expired: the liveness check is in the WHERE clause so an expired client can
+// never be resurrected by a racing request.
+func (d *Store) TouchClient(clientID string, ttl time.Duration) error {
+	if ttl <= 0 {
+		return nil
+	}
+	now := time.Now()
+	return d.db.Model(&types.ClientInfo{}).
+		Where("client_id = ? AND dynamic = ? AND expires_at > ?", clientID, true, now.Unix()).
+		Update("expires_at", now.Add(ttl).Unix()).Error
+}
+
 // StoreClient stores a new client
 func (d *Store) StoreClient(client *types.ClientInfo) error {
 	return d.db.Create(client).Error
@@ -173,6 +188,20 @@ func (d *Store) UpdateGrant(grant *types.Grant) error {
 		return fmt.Errorf("grant not found: id=%s, user_id=%s", grant.ID, grant.UserID)
 	}
 
+	return nil
+}
+
+// ExtendGrant sets a grant's expiry (Unix seconds). Called on each successful
+// refresh so the grant lifetime slides with activity instead of expiring at a
+// fixed login+RefreshTTL deadline.
+func (d *Store) ExtendGrant(grantID, userID string, expiresAt int64) error {
+	result := d.db.Model(&types.Grant{}).Where("id = ? AND user_id = ?", grantID, userID).Update("expires_at", expiresAt)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected == 0 {
+		return fmt.Errorf("grant not found: id=%s, user_id=%s", grantID, userID)
+	}
 	return nil
 }
 

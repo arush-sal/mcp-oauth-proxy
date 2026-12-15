@@ -63,7 +63,7 @@ type RootCmd struct {
 	// Session & cookie lifetime / security (F5). Defaults reproduce the prior
 	// hardcoded behavior exactly.
 	CookieExpire   string `name:"cookie-expire" env:"COOKIE_EXPIRE" usage:"Access-token / access-cookie lifetime as a Go duration (e.g. 30m, 1h, 2h)" default:"1h"`
-	CookieRefresh  string `name:"cookie-refresh" env:"COOKIE_REFRESH" usage:"Refresh-token / refresh-cookie lifetime AND grant expiry as a Go duration (e.g. 720h)" default:"720h"`
+	CookieRefresh  string `name:"cookie-refresh" env:"COOKIE_REFRESH" usage:"Refresh-token / refresh-cookie lifetime AND grant expiry as a Go duration (e.g. 720h). Both slide on every successful refresh, so this is an idle timeout" default:"720h"`
 	CookieSecure   string `name:"cookie-secure" env:"COOKIE_SECURE" usage:"Cookie Secure attribute policy: 'auto' (Secure when request is HTTPS), 'true' (always), or 'false' (never)" default:"auto"`
 	CookieSameSite string `name:"cookie-samesite" env:"COOKIE_SAMESITE" usage:"Cookie SameSite attribute: 'lax' (default), 'strict', or 'none' ('none' requires COOKIE_SECURE=true)" default:"lax"`
 
@@ -88,12 +88,13 @@ type RootCmd struct {
 
 	// DCR abuse bounds (M1). MaxDynamicClients caps how many DCR-registered
 	// clients may exist at once; the default is finite so the protection is on by
-	// default, and 0 means unlimited. DynamicClientTTL expires DCR-registered
-	// clients after issued_at+TTL (rejected at lookup and garbage-collected);
-	// default 0 means no expiry. A negative MaxDynamicClients (the flag default)
+	// default, and 0 means unlimited. DynamicClientTTL is an idle TTL for
+	// DCR-registered clients: expiry is issued_at+TTL and slides to now+TTL on
+	// each successful token grant (expired clients are rejected at lookup and
+	// garbage-collected); default 0 means no expiry. A negative MaxDynamicClients (the flag default)
 	// resolves to the finite built-in default.
 	MaxDynamicClients int           `name:"max-dynamic-clients" env:"MAX_DYNAMIC_CLIENTS" usage:"Maximum number of Dynamic Client Registration clients allowed at once. When DCR is enabled, /register rejects new registrations once this many DCR clients exist. 0 means unlimited; the default is finite so the protection is on by default" default:"-1"`
-	DynamicClientTTL  time.Duration `name:"dynamic-client-ttl" env:"DYNAMIC_CLIENT_TTL" usage:"Lifetime of a DCR-registered client (e.g. 720h). When >0, a registered client expires at issued_at+TTL: it is rejected by the authorize/token lookup once expired and is garbage-collected. Default 0 means no expiry; statically provisioned clients are never expired" default:"0"`
+	DynamicClientTTL  time.Duration `name:"dynamic-client-ttl" env:"DYNAMIC_CLIENT_TTL" usage:"Idle TTL of a DCR-registered client (e.g. 720h). When >0, a registered client expires at issued_at+TTL and each successful token grant extends it to now+TTL; once expired it is rejected by the authorize/token lookup and garbage-collected. Set it >= COOKIE_REFRESH so a client never expires before its sessions. Default 0 means no expiry; statically provisioned clients are never expired" default:"0"`
 
 	// DCRAllowedRedirectHosts restricts https redirect URI hosts at /register
 	// and /authorize. Unset = any https host (back-compat); "none" or empty =

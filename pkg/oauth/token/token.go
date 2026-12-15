@@ -25,6 +25,8 @@ type TokenStore interface {
 	GetTokenByRefreshToken(refreshToken string) (*types.TokenData, error)
 	RevokeToken(token string) error
 	RevokeTokensByGrant(grantID string) error
+	ExtendGrant(grantID, userID string, expiresAt int64) error
+	TouchClient(clientID string, ttl time.Duration) error
 }
 
 type Handler struct {
@@ -37,14 +39,26 @@ type Handler struct {
 	encryptionKey []byte
 	// session carries the resolved access/refresh token lifetimes.
 	session types.SessionConfig
+	// dynamicClientTTL is the DCR client idle TTL; each successful token
+	// issuance slides the client's expiry by it. 0 disables expiry.
+	dynamicClientTTL time.Duration
 }
 
-func NewHandler(db TokenStore, authorizer *authz.Authorizer, encryptionKey []byte, session types.SessionConfig) http.Handler {
+func NewHandler(db TokenStore, authorizer *authz.Authorizer, encryptionKey []byte, session types.SessionConfig, dynamicClientTTL time.Duration) http.Handler {
 	return &Handler{
-		db:            db,
-		authorizer:    authorizer,
-		encryptionKey: encryptionKey,
-		session:       session,
+		db:               db,
+		authorizer:       authorizer,
+		encryptionKey:    encryptionKey,
+		session:          session,
+		dynamicClientTTL: dynamicClientTTL,
+	}
+}
+
+// touchClient slides the DCR client's idle expiry after tokens were issued. It
+// is best-effort: the tokens are already stored, so a failure is only logged.
+func (p *Handler) touchClient(clientID string) {
+	if err := p.db.TouchClient(clientID, p.dynamicClientTTL); err != nil {
+		log.Printf("Failed to extend client expiry for client=%q: %v", clientID, err)
 	}
 }
 
@@ -317,6 +331,7 @@ func (p *Handler) handleAuthorizationCodeGrant(w http.ResponseWriter, r *http.Re
 		})
 		return
 	}
+	p.touchClient(clientID)
 
 	response := types.TokenResponse{
 		AccessToken:  accessToken,
@@ -474,6 +489,13 @@ func (p *Handler) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request
 	if err := p.db.RevokeToken(oldRefreshToken); err != nil {
 		log.Printf("Failed to revoke old refresh token: %v", err)
 	}
+
+	// Slide the grant and client expiry with activity so an active session is
+	// not cut off at a fixed deadline. Best-effort: tokens are already issued.
+	if err := p.db.ExtendGrant(tokenData.GrantID, tokenData.UserID, refreshTokenExpiresAt.Unix()); err != nil {
+		log.Printf("Failed to extend grant expiry for grant=%q: %v", tokenData.GrantID, err)
+	}
+	p.touchClient(clientID)
 
 	response := types.TokenResponse{
 		AccessToken:  accessToken,

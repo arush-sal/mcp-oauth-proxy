@@ -131,9 +131,10 @@ type Config struct {
 	// therefore uncapped unless you opt in.
 	MaxDynamicClients int
 
-	// DynamicClientTTL is the lifetime of a DCR-registered client (M1). When > 0,
-	// a registered client expires at issued_at + TTL: it is rejected by the
-	// authorize/token client lookup once expired and is garbage-collected by the
+	// DynamicClientTTL is the idle lifetime of a DCR-registered client (M1). When
+	// > 0, a registered client expires at issued_at + TTL, and each successful
+	// token grant for it slides the expiry to now + TTL. Once expired it is
+	// rejected by the authorize/token client lookup and garbage-collected by the
 	// periodic cleanup. The default is 0 = no expiry (back-compat); statically
 	// provisioned clients are never given a TTL regardless of this value.
 	DynamicClientTTL time.Duration

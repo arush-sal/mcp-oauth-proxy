@@ -143,7 +143,7 @@ export ENCRYPTION_KEY="your-encryption-key"
 | `ID_TOKEN_HEADER`           | ❌ | Custom header to carry the raw verified id_token (no `Bearer ` prefix). When empty and forwarding the id_token, uses `Authorization: Bearer <id_token>` |
 | `STRIP_INBOUND_IDENTITY_HEADERS` | ❌ | Strip client-supplied identity / forwarded headers from the upstream request so a caller cannot spoof identity. Default `false`. See "Inbound header hygiene" |
 | `COOKIE_EXPIRE`             | ❌ | Access-token / access-cookie lifetime as a Go duration string (e.g. `30m`, `1h`, `2h`). Default `1h`. Must be positive. See "Session & cookie lifetime" |
-| `COOKIE_REFRESH`            | ❌ | Refresh-token / refresh-cookie lifetime **and** grant expiry, as a Go duration string (e.g. `720h`). Default `720h` (30 days). Must be positive |
+| `COOKIE_REFRESH`            | ❌ | Refresh-token / refresh-cookie lifetime **and** grant expiry, as a Go duration string (e.g. `720h`). Both slide on every successful refresh (idle timeout). Default `720h` (30 days). Must be positive |
 | `COOKIE_SECURE`             | ❌ | Cookie `Secure` attribute policy: `auto` (default; Secure when the request is HTTPS), `true` (always), or `false` (never) |
 | `COOKIE_SAMESITE`           | ❌ | Cookie `SameSite` attribute: `lax` (default), `strict`, or `none`. `none` requires `COOKIE_SECURE=true` |
 | `HEALTH_PATH`               | ❌ | Liveness probe path. Default `/healthz`. Returns 200 unconditionally. See "Health & metrics" |
@@ -153,7 +153,7 @@ export ENCRYPTION_KEY="your-encryption-key"
 | `METRICS_ADDRESS`           | ❌ | When set (e.g. `:9090`), serve metrics on a **separate** listener at this address instead of the main server. When empty and `ENABLE_METRICS=true`, metrics are served on the main server at `METRICS_PATH` |
 | `ENABLE_DYNAMIC_CLIENT_REGISTRATION` | ❌ | Allow clients to self-register via the `/register` endpoint (RFC 7591). Default `false`. When `false`, `/register` returns `403` and the authorization-server metadata omits `registration_endpoint`; existing clients keep working. See "Dynamic Client Registration" |
 | `MAX_DYNAMIC_CLIENTS`       | ❌ | Maximum number of Dynamic Client Registration clients allowed at once. When DCR is enabled, `/register` rejects new registrations with `429` once this many DCR clients exist (does not store). **Default `100`** so the anti-DB-fill protection is on by default; set to `0` for **unlimited**. Statically/pre-registered clients are never counted against this cap. See "Dynamic Client Registration" |
-| `DYNAMIC_CLIENT_TTL`        | ❌ | Lifetime of a DCR-registered client as a Go duration (e.g. `720h`). When `> 0`, a registered client expires at `issued_at + TTL`: an expired `client_id` is rejected by the `/authorize` and `/token` client lookup (`invalid_client`) and the client is garbage-collected by the periodic cleanup. **Default `0` = no expiry** (back-compat). Statically/pre-registered clients are never given a TTL and are never GC'd. See "Dynamic Client Registration" |
+| `DYNAMIC_CLIENT_TTL`        | ❌ | Idle lifetime of a DCR-registered client as a Go duration (e.g. `720h`). When `> 0`, a registered client expires at `issued_at + TTL`, extended to `now + TTL` on each successful token grant; recommended `>= COOKIE_REFRESH`. An expired `client_id` is rejected by the `/authorize` and `/token` client lookup (`invalid_client`) and the client is garbage-collected by the periodic cleanup. **Default `0` = no expiry** (back-compat). Statically/pre-registered clients are never given a TTL and are never GC'd. See "Dynamic Client Registration" |
 | `DCR_ALLOWED_REDIRECT_HOSTS` | ❌ | Restricts which `https` redirect URI hosts are accepted at `/register` and enforced again at `/authorize`. **Unset (default) = any `https` host** (back-compat). `none` or set-but-empty = reject every `https` redirect (loopback `http` and private-use schemes stay allowed; **recommended for CLI/desktop-only deployments**). Otherwise a comma-separated list of exact hostnames, e.g. `claude.ai,chatgpt.com`: case-insensitive, hostname only (an explicit port on an allowed host is accepted), no wildcard or suffix matching. Internationalized hosts must be listed in punycode (`xn--`) form. Entries with a scheme, path, port or wildcard are rejected at startup. See "Dynamic Client Registration" |
 | `EXTERNAL_BASE_URL`         | ❌ | Authoritative external base URL of the proxy (e.g. `https://auth.example.com`). When set, it **overrides and ignores** the client-supplied `X-Mcp-Oauth-Proxy-URL` and `X-Forwarded-Proto` headers entirely when deriving the external base URL (which feeds redirect URIs, OAuth metadata, and the `WWW-Authenticate` `resource_metadata`) **and** the automatic cookie `Secure` decision (the scheme is taken from this URL), **regardless of `TRUST_FORWARDED_HEADERS`**. Must be an absolute `http`/`https` URL with a host and no path/query/fragment (validated at startup). **Recommended** behind a load balancer (e.g. an ALB) that does not strip arbitrary client-supplied headers, since those forwarded headers are otherwise spoofable |
 | `XFF_TRUSTED_HOP_COUNT`     | ❌ | Number of trusted proxy hops in front of this server, used to pick the per-IP rate-limit client IP from `X-Forwarded-For` (only when `TRUST_FORWARDED_HEADERS=true`). The `X-Forwarded-For` chain is appended left-to-right, so the **rightmost** entries are added by the closest trusted proxies: with `N` hops the real client IP is the entry `N` positions from the **right**, and spoofed client-supplied entries to the left are ignored. Default `0` trusts **no** `X-Forwarded-For` entry and uses `RemoteAddr`, so a single spoofed `X-Forwarded-For` cannot rotate the rate-limit key. **Warning:** leaving this unset (`0`) behind a trusted load balancer (e.g. an ALB) collapses **all** clients onto a single rate-limit key (the load balancer's `RemoteAddr`), so one heavy user exhausts the shared quota for everyone. Operators behind a trusted LB **must** set this to their hop count (`1` for a single ALB) for correct, non-spoofable per-client keys. `X-Real-IP` is never used for the key. In **proxy** mode the same selection decides the upstream `X-Forwarded-For`: the selected client IP through the rightmost entry, plus the peer IP; entries to its left (client-spoofable), a malformed or too-short chain, or hop count `0` leave just the peer IP. The inbound `Forwarded`, `X-Forwarded-Uri`, `X-Real-IP`, `X-Forwarded-Port`, `X-Forwarded-Prefix` and path-override (`X-Original-URL`, `X-Rewrite-URL`, `X-Original-URI`, `X-Forwarded-Path`, `X-Envoy-Original-Path`) headers are never passed to the upstream |
@@ -175,7 +175,9 @@ need no changes.
   cookie `Max-Age`, and the `expires_in` value in token responses.
 - `COOKIE_REFRESH` (default `720h`, i.e. 30 days) sets the refresh-token
   lifetime, the refresh cookie `Max-Age`, and the authorization grant expiry
-  (which mirrors the refresh token, as before).
+  (which mirrors the refresh token). Both slide forward on every successful
+  refresh, so `COOKIE_REFRESH` is an idle timeout: a session that refreshes at
+  least once per `COOKIE_REFRESH` never has to log in again.
 - Both accept a Go duration string parsed with
   [`time.ParseDuration`](https://pkg.go.dev/time#ParseDuration) (e.g. `30m`,
   `90m`, `2h`, `720h`). Values must be strictly positive; a non-positive or
@@ -320,13 +322,17 @@ DCR is also bounded so an unauthenticated caller cannot fill the database:
   storing**. The **default is `100`** (finite, so the protection is on by
   default); set `MAX_DYNAMIC_CLIENTS=0` for unlimited. Statically/pre-registered
   clients do not count against the cap.
-- **An optional TTL expires stale clients.** When `DYNAMIC_CLIENT_TTL > 0`, each
-  newly registered client is stamped with an expiry of `issued_at + TTL`. An
-  expired `client_id` is treated as not-found by the `/authorize` and `/token`
-  client lookup (`invalid_client`), and a periodic garbage collector — the same
-  hourly cleanup that prunes expired tokens — deletes expired clients. The
-  **default is `0` = no expiry** (back-compat). Only DCR-registered clients get a
-  TTL; statically/pre-registered clients (expiry `0`) are never expired or GC'd.
+- **An optional idle TTL expires stale clients.** When `DYNAMIC_CLIENT_TTL > 0`,
+  each newly registered client is stamped with an expiry of `issued_at + TTL`,
+  and every successful `/token` grant (authorization code or refresh) slides it
+  to `now + TTL`, so only clients that stop using the proxy expire. An expired
+  `client_id` is treated as not-found by the `/authorize` and `/token` client
+  lookup (`invalid_client`) and is never revived; a periodic garbage collector
+  (the same hourly cleanup that prunes expired tokens) deletes expired clients.
+  Set `DYNAMIC_CLIENT_TTL >= COOKIE_REFRESH`, otherwise an agent's client can
+  expire while its refresh token is still valid. The **default is `0` = no
+  expiry** (back-compat). Only DCR-registered clients get a TTL;
+  statically/pre-registered clients (expiry `0`) are never expired or GC'd.
 - **`/register` is rate-limited.** The endpoint is behind the same per-IP rate
   limiter as `/authorize` and `/token` (see `TRUST_FORWARDED_HEADERS` /
   `XFF_TRUSTED_HOP_COUNT` for how the client IP is derived).

@@ -25,6 +25,20 @@ type fakeTokenStore struct {
 	grantErr      error
 	refreshData   *types.TokenData
 	stored        []*types.TokenData
+
+	extendedGrants map[string]int64
+	extendErr      error
+}
+
+func (s *fakeTokenStore) ExtendGrant(grantID, _ string, expiresAt int64) error {
+	if s.extendErr != nil {
+		return s.extendErr
+	}
+	if s.extendedGrants == nil {
+		s.extendedGrants = map[string]int64{}
+	}
+	s.extendedGrants[grantID] = expiresAt
+	return nil
 }
 
 func (s *fakeTokenStore) GetToken(string) (*types.TokenData, error) { return nil, nil }
@@ -449,4 +463,55 @@ func findRespCookie(cookies []*http.Cookie, name string) *http.Cookie {
 		}
 	}
 	return nil
+}
+
+// refreshFixture builds a cookie validator plus the request for a successful
+// internal refresh of grant-1.
+func refreshFixture(t *testing.T, store *fakeTokenStore) (*TokenValidator, *http.Request) {
+	t.Helper()
+	key := make([]byte, 32)
+	const userID, grantID = "user-1", "grant-1"
+	accessToken := userID + ":" + grantID + ":access-secret"
+	refreshToken := userID + ":" + grantID + ":refresh-secret"
+	tokenData := &types.TokenData{
+		AccessToken:           accessToken,
+		RefreshToken:          refreshToken,
+		UserID:                userID,
+		GrantID:               grantID,
+		ExpiresAt:             time.Now().Add(5 * time.Minute),
+		RefreshTokenExpiresAt: time.Now().Add(24 * time.Hour),
+	}
+	grant := grantWithClaims(t, idtoken.Claims{Email: "user@example.com", EmailVerified: true})
+	a, err := authz.New(authz.Config{EmailDomains: []string{"example.com"}})
+	require.NoError(t, err)
+	store.grant = grant
+	store.refreshData = tokenData
+	return newCookieValidator(t, store, a, tokenData, grant), cookieRequest(t, key, accessToken, refreshToken)
+}
+
+// TestRefreshAccessTokenSlidesGrantExpiry proves the internal cookie refresh
+// extends the grant to now+RefreshTTL, so an active browser session is not cut
+// off by cleanup at a fixed login+RefreshTTL deadline.
+func TestRefreshAccessTokenSlidesGrantExpiry(t *testing.T) {
+	store := &fakeTokenStore{}
+	v, req := refreshFixture(t, store)
+
+	_, err := v.refreshAccessToken(httptest.NewRecorder(), req)
+
+	require.NoError(t, err)
+	require.Contains(t, store.extendedGrants, "grant-1")
+	assert.InDelta(t, time.Now().Add(v.session.RefreshTTL).Unix(), store.extendedGrants["grant-1"], 5)
+}
+
+// TestRefreshAccessTokenExtendFailureStillRefreshes proves the grant extension
+// is best-effort: the rotated token is already stored, so a failed write must
+// not fail the refresh.
+func TestRefreshAccessTokenExtendFailureStillRefreshes(t *testing.T) {
+	store := &fakeTokenStore{extendErr: errors.New("db down")}
+	v, req := refreshFixture(t, store)
+
+	tok, err := v.refreshAccessToken(httptest.NewRecorder(), req)
+
+	require.NoError(t, err)
+	assert.NotEmpty(t, tok)
 }

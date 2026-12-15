@@ -54,6 +54,7 @@ type TokenStore interface {
 	RevokeTokensByGrant(grantID string) error
 	StoreAuthRequest(key string, data map[string]any) error
 	GetGrant(grantID, userID string) (*types.Grant, error)
+	ExtendGrant(grantID, userID string, expiresAt int64) error
 }
 
 func NewTokenValidator(tokenManager *tokens.TokenManager, encryptionKey []byte, db TokenStore, provider providers.Provider, routePrefix, clientID, clientSecret, cookieNamePrefix, mcpServerID string, scopesSupported, mcpPaths []string, authorizer *authz.Authorizer, idTokenVerifier IDTokenVerifier, session types.SessionConfig) *TokenValidator {
@@ -257,6 +258,13 @@ func (p *TokenValidator) refreshAccessToken(w http.ResponseWriter, r *http.Reque
 	// cookie from minting a parallel session.
 	if err := p.db.RevokeToken(refreshToken); err != nil {
 		fmt.Printf("Failed to revoke old refresh token after rotation: %v\n", err)
+	}
+
+	// Slide the grant expiry with activity so cleanup does not end an active
+	// session at a fixed login+RefreshTTL deadline. Best-effort: the rotated
+	// token is already stored.
+	if err := p.db.ExtendGrant(newTokenData.GrantID, newTokenData.UserID, newTokenData.RefreshTokenExpiresAt.Unix()); err != nil {
+		fmt.Printf("Failed to extend grant expiry after rotation: %v\n", err)
 	}
 
 	// Determine if request is secure for cookie Secure flag. RequestIsHTTPS is
