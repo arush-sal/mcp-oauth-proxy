@@ -193,9 +193,13 @@ func (d *Store) UpdateGrant(grant *types.Grant) error {
 
 // ExtendGrant sets a grant's expiry (Unix seconds). Called on each successful
 // refresh so the grant lifetime slides with activity instead of expiring at a
-// fixed login+RefreshTTL deadline.
+// fixed login+RefreshTTL deadline. Only a live grant is extended: the liveness
+// check is in the WHERE clause so an expired grant that cleanup has not yet
+// deleted can never be revived.
 func (d *Store) ExtendGrant(grantID, userID string, expiresAt int64) error {
-	result := d.db.Model(&types.Grant{}).Where("id = ? AND user_id = ?", grantID, userID).Update("expires_at", expiresAt)
+	result := d.db.Model(&types.Grant{}).
+		Where("id = ? AND user_id = ? AND expires_at > ?", grantID, userID, time.Now().Unix()).
+		Update("expires_at", expiresAt)
 	if result.Error != nil {
 		return result.Error
 	}
@@ -205,10 +209,12 @@ func (d *Store) ExtendGrant(grantID, userID string, expiresAt int64) error {
 	return nil
 }
 
-// GetGrant retrieves a grant by ID and user ID
+// GetGrant retrieves a grant by ID and user ID. A grant whose expiry has passed
+// is treated as not-found, so it cannot be used in the window before the
+// cleanup pass deletes it. expires_at = 0 means "never expires".
 func (d *Store) GetGrant(grantID, userID string) (*types.Grant, error) {
 	var grant types.Grant
-	err := d.db.First(&grant, "id = ? AND user_id = ?", grantID, userID).Error
+	err := d.db.First(&grant, "id = ? AND user_id = ? AND (expires_at = 0 OR expires_at > ?)", grantID, userID, time.Now().Unix()).Error
 	if err != nil {
 		return nil, err
 	}

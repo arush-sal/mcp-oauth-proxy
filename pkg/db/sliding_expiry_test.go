@@ -59,12 +59,12 @@ func TestTouchClientNonPositiveTTLIsNoop(t *testing.T) {
 	assert.Equal(t, soon, got.ExpiresAt)
 }
 
-// TestExtendGrantSurvivesCleanup proves an extended grant outlives its original
-// expiry: CleanupExpiredTokens must not delete it once ExtendGrant moved it.
-func TestExtendGrantSurvivesCleanup(t *testing.T) {
+// TestExtendGrantMovesLiveGrantExpiry proves ExtendGrant slides a live grant's
+// expiry and that cleanup keeps it while still deleting expired grants.
+func TestExtendGrantMovesLiveGrantExpiry(t *testing.T) {
 	store := newTestStore(t)
 	now := time.Now()
-	require.NoError(t, store.StoreGrant(&types.Grant{ID: "g1", ClientID: "c", UserID: "u1", CreatedAt: now.Add(-2 * time.Hour).Unix(), ExpiresAt: now.Add(-time.Minute).Unix()}))
+	require.NoError(t, store.StoreGrant(&types.Grant{ID: "g1", ClientID: "c", UserID: "u1", CreatedAt: now.Add(-2 * time.Hour).Unix(), ExpiresAt: now.Add(time.Minute).Unix()}))
 	require.NoError(t, store.StoreGrant(&types.Grant{ID: "g2", ClientID: "c", UserID: "u1", CreatedAt: now.Add(-2 * time.Hour).Unix(), ExpiresAt: now.Add(-time.Minute).Unix()}))
 
 	newExpiry := now.Add(time.Hour).Unix()
@@ -78,8 +78,36 @@ func TestExtendGrantSurvivesCleanup(t *testing.T) {
 
 	_, err = store.GetGrant("g1", "u1")
 	assert.NoError(t, err, "extended grant must survive cleanup")
-	_, err = store.GetGrant("g2", "u1")
-	assert.Error(t, err, "unextended expired grant is still cleaned up")
+	var count int64
+	require.NoError(t, store.db.Model(&types.Grant{}).Where("id = ?", "g2").Count(&count).Error)
+	assert.Zero(t, count, "expired grant is still cleaned up")
+}
+
+// TestExtendGrantNeverResurrectsExpiredGrant proves an already-expired grant
+// that cleanup has not yet deleted cannot be revived by a refresh.
+func TestExtendGrantNeverResurrectsExpiredGrant(t *testing.T) {
+	store := newTestStore(t)
+	now := time.Now()
+	oldExpiry := now.Add(-time.Minute).Unix()
+	require.NoError(t, store.StoreGrant(&types.Grant{ID: "g1", ClientID: "c", UserID: "u1", CreatedAt: now.Add(-2 * time.Hour).Unix(), ExpiresAt: oldExpiry}))
+
+	assert.Error(t, store.ExtendGrant("g1", "u1", now.Add(time.Hour).Unix()))
+
+	var grant types.Grant
+	require.NoError(t, store.db.First(&grant, "id = ?", "g1").Error)
+	assert.Equal(t, oldExpiry, grant.ExpiresAt, "expired grant must keep its expiry")
+}
+
+// TestGetGrantRejectsExpiredGrant proves an expired grant is treated as
+// not-found before the hourly cleanup deletes it, so neither a refresh nor an
+// access-token check can use it in that window.
+func TestGetGrantRejectsExpiredGrant(t *testing.T) {
+	store := newTestStore(t)
+	now := time.Now()
+	require.NoError(t, store.StoreGrant(&types.Grant{ID: "g1", ClientID: "c", UserID: "u1", CreatedAt: now.Add(-2 * time.Hour).Unix(), ExpiresAt: now.Add(-time.Minute).Unix()}))
+
+	_, err := store.GetGrant("g1", "u1")
+	assert.Error(t, err)
 }
 
 // TestExtendGrantUnknownGrantErrors proves a missing grant is reported, so the
